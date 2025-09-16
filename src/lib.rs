@@ -117,6 +117,11 @@ pub struct Pid<T: Number> {
     pub ki: T,
     /// Derivative gain.
     pub kd: T,
+    // anti-windup back-calculation gain (0 disables)
+    pub k_aw: T,
+    pub tau_d_f: T, // derivative filter time-constant in "samples" (0 => off)
+    d_state: T,     // filtered derivative
+
     /// Limiter for the proportional term: `-p_limit <= P <= p_limit`.
     pub p_limit: T,
     /// Limiter for the integral term: `-i_limit <= I <= i_limit`.
@@ -177,6 +182,9 @@ where
             kp: T::zero(),
             ki: T::zero(),
             kd: T::zero(),
+            k_aw: T::zero(),
+            tau_d_f: T::zero(),
+            d_state: T::zero(),
             p_limit: T::zero(),
             i_limit: T::zero(),
             d_limit: T::zero(),
@@ -239,19 +247,32 @@ where
 
         // Mitigate derivative kick: Use the derivative of the measurement
         // rather than the derivative of the error.
-        let d_unbounded = -match self.prev_measurement.as_ref() {
-            Some(prev_measurement) => measurement - *prev_measurement,
+        let y_dot = match self.prev_measurement {
+            Some(prev) => measurement - prev,
             None => T::zero(),
-        } * self.kd;
+        };
         self.prev_measurement = Some(measurement);
+
+        // Low-pass filter: alpha = 1/(τ+1) in “samples”
+        let alpha = if self.tau_d_f > T::zero() {
+            T::one() / (self.tau_d_f + T::one())
+        } else {
+            T::one()
+        };
+        self.d_state = self.d_state + alpha * (y_dot - self.d_state);
+        let d_unbounded = -(self.d_state) * self.kd;
         let d = apply_limit(self.d_limit, d_unbounded);
 
         // Calculate the final output by adding together the PID terms, then
         // apply the final defined output limit
-        let output = p + self.integral_term + d;
-        let output = apply_limit(self.output_limit, output);
+        let u_unsat = p + self.integral_term + d;
+        let output = apply_limit(self.output_limit, u_unsat);
 
-        // Return the individual term's contributions and the final output
+        // Anti-windup back-calculation: integ += k_aw * (u_sat - u_unsat)
+        let aw = self.k_aw * (output - u_unsat);
+        self.integral_term = apply_limit(self.i_limit, self.integral_term + aw);
+
+        // Return contributions (note: i term now includes back-calc correction)
         ControlOutput {
             p,
             i: self.integral_term,
